@@ -11,6 +11,13 @@
   "engines": {
     "node": ">=22.0.0"
   },
+  "scripts": {
+    "test": "node --test test/gpu-handoff.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
   "pi": {
     "extensions": [
       "./extensions/gpu-handoff.ts"

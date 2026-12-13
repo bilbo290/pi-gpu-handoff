@@ -8,19 +8,21 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-const CFG = {
-  basaltUrl: process.env.BASALT_URL ?? "http://127.0.0.1:8080",
-  // Use "/unload" (frees VRAM + host RAM) for 32GB systems, or "/sleep" if you have 96GB+ RAM.
-  basaltEvictPath: process.env.BASALT_EVICT_PATH ?? "/unload",
-  // Optional: set BASALT_MODEL to explicitly warm/reload Basalt before returning to Pi
-  // (prevents HTTP timeouts if Basalt takes >30s to reload from SSD).
-  basaltModel: process.env.BASALT_MODEL ?? "",
-  comfyUrl: process.env.COMFY_URL ?? "http://127.0.0.1:8188",
-  comfyOutputDir: process.env.COMFY_OUTPUT_DIR ?? "",
-  workflowDir: process.env.COMFY_WORKFLOW_DIR ?? path.join(os.homedir(), "comfy-workflows"),
-  lockFile: process.env.GPU_LOCK_FILE ?? "/tmp/pi-gpu.lock",
-  vramClearThresholdMiB: Number(process.env.GPU_CLEAR_MIB ?? "1500"),
-};
+export function getConfig() {
+  return {
+    basaltUrl: process.env.BASALT_URL ?? "http://127.0.0.1:8080",
+    // Use "/unload" (frees VRAM + host RAM) for 32GB systems, or "/sleep" if you have 96GB+ RAM.
+    basaltEvictPath: process.env.BASALT_EVICT_PATH ?? "/unload",
+    // Optional: set BASALT_MODEL to explicitly warm/reload Basalt before returning to Pi
+    // (prevents HTTP timeouts if Basalt takes >30s to reload from SSD).
+    basaltModel: process.env.BASALT_MODEL ?? "",
+    comfyUrl: process.env.COMFY_URL ?? "http://127.0.0.1:8188",
+    comfyOutputDir: process.env.COMFY_OUTPUT_DIR ?? "",
+    workflowDir: process.env.COMFY_WORKFLOW_DIR ?? path.join(os.homedir(), "comfy-workflows"),
+    lockFile: process.env.GPU_LOCK_FILE ?? path.join(os.tmpdir(), "pi-gpu.lock"),
+    vramClearThresholdMiB: Number(process.env.GPU_CLEAR_MIB ?? "1500"),
+  };
+}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -37,7 +39,11 @@ async function getGpuStats(): Promise<GpuStats | null> {
       "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
       "--format=csv,noheader,nounits",
     ]);
-    const parts = stdout.trim().split("\n")[0].split(",").map((s) => Number.parseInt(s.trim(), 10));
+    const parts = stdout
+      .trim()
+      .split("\n")[0]
+      .split(",")
+      .map((s) => Number.parseInt(s.trim(), 10));
     if (parts.length >= 4 && parts.every(Number.isFinite)) {
       return { usedMiB: parts[0], totalMiB: parts[1], tempC: parts[2], utilPct: parts[3] };
     }
@@ -47,7 +53,7 @@ async function getGpuStats(): Promise<GpuStats | null> {
   }
 }
 
-function renderBar(pct: number, width = 18): string {
+export function renderBar(pct: number, width = 18): string {
   const clamped = Math.max(0, Math.min(100, pct));
   const filled = Math.round((clamped / 100) * width);
   return "█".repeat(filled) + "░".repeat(width - filled);
@@ -79,9 +85,9 @@ function clearGpuHud(ctx: any) {
   if (ctx?.hasUI) ctx.ui.setWidget("gpu-hud", undefined);
 }
 
-function acquireLock(): () => void {
+export function acquireLock(lockFile = getConfig().lockFile): () => void {
   const tryCreate = () => {
-    const fd = fs.openSync(CFG.lockFile, "wx");
+    const fd = fs.openSync(lockFile, "wx");
     fs.writeFileSync(fd, String(process.pid));
     fs.closeSync(fd);
   };
@@ -90,7 +96,7 @@ function acquireLock(): () => void {
     tryCreate();
   } catch (err: any) {
     if (err?.code !== "EEXIST") throw err;
-    const raw = fs.readFileSync(CFG.lockFile, "utf8").trim();
+    const raw = fs.readFileSync(lockFile, "utf8").trim();
     const pid = Number.parseInt(raw, 10);
     let alive = false;
     if (Number.isFinite(pid)) {
@@ -102,23 +108,24 @@ function acquireLock(): () => void {
       }
     }
     if (alive) {
-      throw new Error(`GPU is already locked by PID ${pid} (${CFG.lockFile}).`);
+      throw new Error(`GPU is already locked by PID ${pid} (${lockFile}).`);
     }
-    fs.rmSync(CFG.lockFile, { force: true });
+    fs.rmSync(lockFile, { force: true });
     tryCreate();
   }
 
   return () => {
     try {
-      fs.rmSync(CFG.lockFile, { force: true });
+      fs.rmSync(lockFile, { force: true });
     } catch {}
   };
 }
 
 async function evictBasalt(notify?: (msg: string) => void) {
-  notify?.(`Evicting Basalt (${CFG.basaltEvictPath}) to free VRAM + RAM...`);
+  const cfg = getConfig();
+  notify?.(`Evicting Basalt (${cfg.basaltEvictPath}) to free VRAM + RAM...`);
   try {
-    await fetch(`${CFG.basaltUrl}${CFG.basaltEvictPath}`, { method: "POST" });
+    await fetch(`${cfg.basaltUrl}${cfg.basaltEvictPath}`, { method: "POST" });
   } catch {
     // Basalt may already be unloaded; verify via nvidia-smi below
   }
@@ -126,19 +133,20 @@ async function evictBasalt(notify?: (msg: string) => void) {
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
     const stats = await getGpuStats();
-    if (!stats || stats.usedMiB <= CFG.vramClearThresholdMiB) return;
+    if (!stats || stats.usedMiB <= cfg.vramClearThresholdMiB) return;
     await sleep(500);
   }
 }
 
 async function reloadBasaltIfConfigured(notify?: (msg: string) => void) {
-  if (!CFG.basaltModel) return;
-  notify?.(`Reloading Basalt (${CFG.basaltModel})...`);
-  await fetch(`${CFG.basaltUrl}/v1/chat/completions`, {
+  const cfg = getConfig();
+  if (!cfg.basaltModel) return;
+  notify?.(`Reloading Basalt (${cfg.basaltModel})...`);
+  await fetch(`${cfg.basaltUrl}/v1/chat/completions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      model: CFG.basaltModel,
+      model: cfg.basaltModel,
       messages: [{ role: "user", content: "hi" }],
       max_tokens: 1,
     }),
@@ -146,8 +154,9 @@ async function reloadBasaltIfConfigured(notify?: (msg: string) => void) {
 }
 
 async function freeComfyUI() {
+  const cfg = getConfig();
   try {
-    await fetch(`${CFG.comfyUrl}/free`, {
+    await fetch(`${cfg.comfyUrl}/free`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ unload_models: true, free_memory: true }),
@@ -168,7 +177,7 @@ async function withGpuLease<T>(
     if (opts.freeComfyOnExit) {
       opts.notify?.("Freeing ComfyUI VRAM + RAM...");
       await freeComfyUI();
-      await sleep(1000);
+      await sleep(250);
     }
     clearGpuHud(ctx);
     await reloadBasaltIfConfigured(opts.notify);
@@ -176,7 +185,7 @@ async function withGpuLease<T>(
   }
 }
 
-function applyOverrides(workflow: Record<string, any>, overrides?: Record<string, unknown>) {
+export function applyOverrides(workflow: Record<string, any>, overrides?: Record<string, unknown>) {
   if (!overrides) return workflow;
   for (const [key, value] of Object.entries(overrides)) {
     const dot = key.indexOf(".");
@@ -190,9 +199,86 @@ function applyOverrides(workflow: Record<string, any>, overrides?: Record<string
   return workflow;
 }
 
+/**
+ * Parses ComfyUI binary WebSocket preview frames:
+ * - Event 1 (PREVIEW_IMAGE): [u32 event=1][u32 format: 1=jpeg, 2=png][raw image bytes]
+ * - Event 4 (PREVIEW_IMAGE_WITH_METADATA): [u32 event=4][u32 metaLen][utf8 json meta][raw image bytes]
+ */
+export function parseComfyPreviewFrame(
+  buf: ArrayBuffer | Uint8Array,
+): { type: "image"; data: string; mimeType: string } | null {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  if (bytes.byteLength <= 8) return null;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const eventType = view.getUint32(0, false);
+
+  if (eventType === 1) {
+    const imgType = view.getUint32(4, false);
+    const mimeType = imgType === 2 ? "image/png" : "image/jpeg";
+    const payload = Buffer.from(bytes.buffer, bytes.byteOffset + 8, bytes.byteLength - 8);
+    return { type: "image", data: payload.toString("base64"), mimeType };
+  }
+
+  if (eventType === 4) {
+    const metaLen = view.getUint32(4, false);
+    if (bytes.byteLength <= 8 + metaLen) return null;
+    let mimeType = "image/jpeg";
+    try {
+      const metaText = Buffer.from(bytes.buffer, bytes.byteOffset + 8, metaLen).toString("utf8");
+      const meta = JSON.parse(metaText);
+      if (typeof meta?.image_type === "string" && meta.image_type.includes("/")) {
+        mimeType = meta.image_type;
+      }
+    } catch {}
+    const payload = Buffer.from(
+      bytes.buffer,
+      bytes.byteOffset + 8 + metaLen,
+      bytes.byteLength - 8 - metaLen,
+    );
+    return { type: "image", data: payload.toString("base64"), mimeType };
+  }
+
+  return null;
+}
+
+/**
+ * Appends terminal output to a rolling line buffer while handling carriage returns (\r)
+ * so tqdm / progress bars overwrite the current line instead of flooding the buffer.
+ */
+export function appendTerminalChunk(lines: string[], chunk: string, maxLines = 400): string[] {
+  const normalized = chunk.replace(/\r\n/g, "\n");
+  const segments = normalized.split("\n");
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (i > 0) {
+      // Newline encountered: start a new line if non-empty
+      if (seg.includes("\r")) {
+        const last = seg.split("\r").pop() ?? "";
+        if (last.length > 0) lines.push(last);
+      } else if (seg.length > 0) {
+        lines.push(seg);
+      }
+    } else if (seg.includes("\r")) {
+      // Carriage return without newline: overwrite the last line in place
+      const last = seg.split("\r").pop() ?? "";
+      if (last.length > 0) {
+        if (lines.length > 0) lines[lines.length - 1] = last;
+        else lines.push(last);
+      }
+    } else if (seg.length > 0) {
+      lines.push(seg);
+    }
+  }
+
+  return lines.length > maxLines ? lines.slice(-Math.floor(maxLines / 2)) : lines;
+}
+
 async function fetchComfyOutputPreview(
   item: { filename: string; subfolder?: string; type?: string },
 ): Promise<{ type: "image"; data: string; mimeType: string } | null> {
+  const cfg = getConfig();
   const ext = path.extname(item.filename).toLowerCase();
   const qs = new URLSearchParams({
     filename: item.filename,
@@ -200,10 +286,9 @@ async function fetchComfyOutputPreview(
     type: item.type ?? "output",
   });
 
-  // Direct image preview
   if ([".png", ".jpg", ".jpeg", ".webp"].includes(ext)) {
     try {
-      const res = await fetch(`${CFG.comfyUrl}/view?${qs.toString()}`);
+      const res = await fetch(`${cfg.comfyUrl}/view?${qs.toString()}`);
       if (!res.ok) return null;
       const buf = Buffer.from(await res.arrayBuffer());
       const mimeType =
@@ -214,18 +299,17 @@ async function fetchComfyOutputPreview(
     }
   }
 
-  // Video 2x2 storyboard preview via ffmpeg (if local file is accessible or downloaded)
   if ([".mp4", ".webm", ".mov", ".mkv"].includes(ext)) {
     const tmpVideo = path.join(os.tmpdir(), `pi-comfy-${Date.now()}${ext}`);
     const tmpGrid = path.join(os.tmpdir(), `pi-comfy-${Date.now()}.jpg`);
     let videoPath = "";
     try {
-      if (CFG.comfyOutputDir) {
-        const candidate = path.join(CFG.comfyOutputDir, item.subfolder ?? "", item.filename);
+      if (cfg.comfyOutputDir) {
+        const candidate = path.join(cfg.comfyOutputDir, item.subfolder ?? "", item.filename);
         if (fs.existsSync(candidate)) videoPath = candidate;
       }
       if (!videoPath) {
-        const res = await fetch(`${CFG.comfyUrl}/view?${qs.toString()}`);
+        const res = await fetch(`${cfg.comfyUrl}/view?${qs.toString()}`);
         if (!res.ok) return null;
         fs.writeFileSync(tmpVideo, Buffer.from(await res.arrayBuffer()));
         videoPath = tmpVideo;
@@ -253,6 +337,20 @@ async function fetchComfyOutputPreview(
   return null;
 }
 
+function waitForWsOpen(ws: WebSocket, timeoutMs = 1500): Promise<void> {
+  if (ws.readyState === WebSocket.OPEN) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    ws.addEventListener("open", done, { once: true });
+    ws.addEventListener("error", done, { once: true });
+    ws.addEventListener("close", done, { once: true });
+  });
+}
+
 export default function gpuHandoffExtension(pi: ExtensionAPI) {
   // 1. Run ComfyUI workflow with live step progress, KSampler latent previews, and automatic VRAM handoff
   pi.registerTool({
@@ -276,9 +374,10 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
       ),
     }),
     async execute(_id, params, signal, onUpdate, ctx) {
+      const cfg = getConfig();
       const wfPath = path.isAbsolute(params.workflow)
         ? params.workflow
-        : path.join(CFG.workflowDir, params.workflow);
+        : path.join(cfg.workflowDir, params.workflow);
 
       if (!fs.existsSync(wfPath)) {
         throw new Error(`Workflow file not found: ${wfPath}`);
@@ -297,9 +396,10 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
         ctx,
         async () => {
           const clientId = `pi-${Date.now()}`;
-          const wsUrl = CFG.comfyUrl.replace(/^http/, "ws") + `/ws?clientId=${clientId}`;
+          const wsUrl = cfg.comfyUrl.replace(/^http/, "ws") + `/ws?clientId=${clientId}`;
           const ws = new WebSocket(wsUrl);
           ws.binaryType = "arraybuffer";
+          ws.onerror = () => {};
 
           const started = Date.now();
           let currentNode = "queued";
@@ -332,25 +432,18 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
               return;
             }
 
-            // Binary KSampler latent preview (requires ComfyUI --preview-method auto|taesd|latent2rgb)
-            if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 8) {
-              const view = new DataView(ev.data);
-              const eventType = view.getUint32(0, false);
-              if (eventType !== 1) return; // 1 = PREVIEW_IMAGE
-              const imgType = view.getUint32(4, false);
-              const mimeType = imgType === 2 ? "image/png" : "image/jpeg";
-              const imgBytes = Buffer.from(ev.data, 8);
-              emit(lastStatus, {
-                type: "image",
-                data: imgBytes.toString("base64"),
-                mimeType,
-              });
+            if (ev.data instanceof ArrayBuffer || ev.data instanceof Uint8Array) {
+              const preview = parseComfyPreviewFrame(ev.data);
+              if (preview) emit(lastStatus, preview);
             }
           };
 
           try {
+            // Wait briefly for WebSocket handshake so we don't miss early node/preview events
+            await waitForWsOpen(ws, 1500);
             emit(lastStatus);
-            const res = await fetch(`${CFG.comfyUrl}/prompt`, {
+
+            const res = await fetch(`${cfg.comfyUrl}/prompt`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ prompt: graph, client_id: clientId }),
@@ -363,10 +456,10 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
             const deadline = Date.now() + timeoutMs;
             while (Date.now() < deadline) {
               if (signal?.aborted) {
-                await fetch(`${CFG.comfyUrl}/interrupt`, { method: "POST" }).catch(() => {});
+                await fetch(`${cfg.comfyUrl}/interrupt`, { method: "POST" }).catch(() => {});
                 throw new Error("ComfyUI job aborted.");
               }
-              const hRes = await fetch(`${CFG.comfyUrl}/history/${promptId}`);
+              const hRes = await fetch(`${cfg.comfyUrl}/history/${promptId}`);
               if (hRes.ok) {
                 const hist = (await hRes.json()) as Record<string, any>;
                 const entry = hist[promptId];
@@ -393,7 +486,7 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
                   );
                 }
               }
-              await sleep(2000);
+              await sleep(500);
             }
             throw new Error(`ComfyUI job ${promptId} timed out after ${params.timeoutSec ?? 600}s.`);
           } finally {
@@ -428,7 +521,7 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
     description:
       "Unloads Basalt, frees ComfyUI VRAM, runs a shell command with exclusive GPU access (e.g. LoRA training) while streaming live progress to Pi, then releases the GPU.",
     parameters: Type.Object({
-      command: Type.String({ description: "Bash command to run with exclusive GPU access." }),
+      command: Type.String({ description: "Shell command to run with exclusive GPU access." }),
       cwd: Type.Optional(Type.String({ description: "Working directory." })),
     }),
     async execute(_id, params, signal, onUpdate, ctx) {
@@ -444,7 +537,11 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
             (resolve, reject) => {
               const started = Date.now();
               const shortCmd = params.command.slice(0, 48);
-              const child = spawn("bash", ["-lc", params.command], {
+              const isWin = process.platform === "win32";
+              const shell = isWin ? "cmd.exe" : "bash";
+              const shellArgs = isWin ? ["/c", params.command] : ["-lc", params.command];
+
+              const child = spawn(shell, shellArgs, {
                 cwd: params.cwd ?? process.cwd(),
                 env: { ...process.env, PYTHONUNBUFFERED: "1" },
                 stdio: ["ignore", "pipe", "pipe"],
@@ -464,12 +561,7 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
               };
 
               const onData = (buf: Buffer) => {
-                const chunk = buf.toString();
-                for (const part of chunk.split("\n")) {
-                  const clean = part.includes("\r") ? part.split("\r").pop()! : part;
-                  if (clean.length > 0) lines.push(clean);
-                }
-                if (lines.length > 400) lines = lines.slice(-200);
+                lines = appendTerminalChunk(lines, buf.toString());
                 flush();
               };
 
@@ -519,6 +611,7 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
       "Checks GPU VRAM/utilization/temperature, host RAM/swap usage, and whether the GPU lock is held.",
     parameters: Type.Object({}),
     async execute() {
+      const cfg = getConfig();
       const [gpu, mem] = await Promise.all([
         execFileAsync("nvidia-smi", [
           "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
@@ -530,7 +623,7 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
           .then((r) => r.stdout.trim())
           .catch(() => "free unavailable"),
       ]);
-      const locked = fs.existsSync(CFG.lockFile);
+      const locked = fs.existsSync(cfg.lockFile);
       return {
         content: [{ type: "text", text: `GPU: ${gpu}\nLock held: ${locked}\n\n${mem}` }],
         details: { gpu, locked },
