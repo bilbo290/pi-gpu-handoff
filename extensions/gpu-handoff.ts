@@ -627,6 +627,7 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
               const child = spawn(shell, shellArgs, {
                 cwd: params.cwd ?? process.cwd(),
                 env: { ...process.env, PYTHONUNBUFFERED: "1" },
+                detached: !isWin, // own process group on Linux/macOS so abort kills grandchildren too
                 stdio: ["ignore", "pipe", "pipe"],
               });
 
@@ -652,16 +653,41 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
               child.stderr.on("data", onData);
 
               const ticker = setInterval(() => flush(true), 2000);
-              const onAbort = () => child.kill("SIGTERM");
+              let killEscalation: ReturnType<typeof setTimeout> | undefined;
+
+              const killTree = (sig: NodeJS.Signals) => {
+                if (!child.pid) return;
+                try {
+                  if (!isWin) {
+                    process.kill(-child.pid, sig);
+                  } else {
+                    child.kill(sig);
+                  }
+                } catch {}
+              };
+
+              const onAbort = () => {
+                emit("[gpu] Aborting process group (SIGTERM)...");
+                killTree("SIGTERM");
+                killEscalation = setTimeout(() => {
+                  emit("[gpu] Process group still alive — sending SIGKILL...");
+                  killTree("SIGKILL");
+                }, 3000);
+              };
               signal?.addEventListener("abort", onAbort, { once: true });
 
-              child.on("error", (err) => {
+              const cleanupTimers = () => {
                 clearInterval(ticker);
+                if (killEscalation) clearTimeout(killEscalation);
+                signal?.removeEventListener("abort", onAbort);
+              };
+
+              child.on("error", (err) => {
+                cleanupTimers();
                 reject(err);
               });
               child.on("close", (code) => {
-                clearInterval(ticker);
-                signal?.removeEventListener("abort", onAbort);
+                cleanupTimers();
                 resolve({
                   code: code ?? -1,
                   tail: lines.slice(-60).join("\n").slice(-4000),

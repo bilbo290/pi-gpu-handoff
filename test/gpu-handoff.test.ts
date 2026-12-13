@@ -359,3 +359,29 @@ test("gpu_exec unloads Basalt, frees ComfyUI, streams output, and releases lock"
     await mock.close();
   }
 });
+
+test("gpu_exec abort terminates running process and releases GPU lock", async () => {
+  const mock = await startMockServer();
+  const lockFile = path.join(os.tmpdir(), `pi-gpu-abort-${Date.now()}.lock`);
+  process.env.BASALT_URL = mock.url;
+  process.env.COMFY_URL = mock.url;
+  process.env.GPU_LOCK_FILE = lockFile;
+
+  const tools = new Map<string, any>();
+  ext.default({ registerTool: (t: any) => tools.set(t.name, t) } as any);
+
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 150);
+
+  try {
+    const cmd = `node -e "setTimeout(() => {}, 10000)"`;
+    const res = await tools
+      .get("gpu_exec")
+      .execute("t4", { command: cmd }, ac.signal, undefined, { hasUI: false });
+
+    assert.notEqual(res.details.code, 0);
+    assert.equal(fs.existsSync(lockFile), false, "GPU lock must be released after abort");
+  } finally {
+    await mock.close();
+  }
+});
