@@ -8,6 +8,7 @@ When Pi calls a GPU tool, Basalt is idle — so this extension automatically:
 3. Runs your **ComfyUI workflow** or **exclusive GPU shell command** (e.g., LoRA training) while streaming live progress, VRAM HUD (`ctx.ui.setWidget`), and **live KSampler latent preview images** straight into Pi's TUI.
 4. Calls ComfyUI `POST /free` (`unload_models: true, free_memory: true`) in a `finally` block so 100% of VRAM + RAM is returned even on error or abort.
 5. Lets Basalt auto-reload on Pi's next turn (or explicitly pre-warms it if `BASALT_MODEL` is set).
+6. **Multi-Pi session safe:** Hooks `before_agent_start` and `turn_start` so any *other* Pi session automatically pauses (showing `⏳ WAITING FOR GPU`) instead of accidentally waking Basalt mid-render and causing an OOM.
 
 ---
 

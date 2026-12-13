@@ -85,10 +85,52 @@ function clearGpuHud(ctx: any) {
   if (ctx?.hasUI) ctx.ui.setWidget("gpu-hud", undefined);
 }
 
-export function acquireLock(lockFile = getConfig().lockFile): () => void {
+export interface LockInfo {
+  pid: number;
+  task: string;
+  startedAt: number;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readActiveLock(lockFile = getConfig().lockFile): LockInfo | null {
+  if (!fs.existsSync(lockFile)) return null;
+  try {
+    const raw = fs.readFileSync(lockFile, "utf8").trim();
+    let info: LockInfo;
+    if (raw.startsWith("{")) {
+      const parsed = JSON.parse(raw);
+      info = {
+        pid: Number(parsed.pid),
+        task: typeof parsed.task === "string" ? parsed.task : "GPU job",
+        startedAt: Number(parsed.startedAt) || Date.now(),
+      };
+    } else {
+      info = { pid: Number.parseInt(raw, 10), task: "GPU job", startedAt: Date.now() };
+    }
+    if (!isPidAlive(info.pid)) {
+      fs.rmSync(lockFile, { force: true });
+      return null;
+    }
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+export function acquireLock(task = "GPU job", lockFile = getConfig().lockFile): () => void {
+  const payload = JSON.stringify({ pid: process.pid, task, startedAt: Date.now() });
   const tryCreate = () => {
     const fd = fs.openSync(lockFile, "wx");
-    fs.writeFileSync(fd, String(process.pid));
+    fs.writeFileSync(fd, payload);
     fs.closeSync(fd);
   };
 
@@ -96,19 +138,9 @@ export function acquireLock(lockFile = getConfig().lockFile): () => void {
     tryCreate();
   } catch (err: any) {
     if (err?.code !== "EEXIST") throw err;
-    const raw = fs.readFileSync(lockFile, "utf8").trim();
-    const pid = Number.parseInt(raw, 10);
-    let alive = false;
-    if (Number.isFinite(pid)) {
-      try {
-        process.kill(pid, 0);
-        alive = true;
-      } catch {
-        alive = false;
-      }
-    }
-    if (alive) {
-      throw new Error(`GPU is already locked by PID ${pid} (${lockFile}).`);
+    const active = readActiveLock(lockFile);
+    if (active) {
+      throw new Error(`GPU is already locked by PID ${active.pid} (${active.task}).`);
     }
     fs.rmSync(lockFile, { force: true });
     tryCreate();
@@ -119,6 +151,44 @@ export function acquireLock(lockFile = getConfig().lockFile): () => void {
       fs.rmSync(lockFile, { force: true });
     } catch {}
   };
+}
+
+/**
+ * Multi-Pi session gate: if another live Pi session holds the GPU lock, pause before
+ * calling Basalt so we don't accidentally wake Basalt mid-render and trigger an OOM.
+ */
+export async function waitForOtherGpuLease(
+  ctx?: any,
+  opts: { lockFile?: string; pollMs?: number; selfPid?: number } = {},
+): Promise<boolean> {
+  const lockFile = opts.lockFile ?? getConfig().lockFile;
+  const pollMs = opts.pollMs ?? 500;
+  const selfPid = opts.selfPid ?? process.pid;
+
+  let waited = false;
+  const started = Date.now();
+
+  while (true) {
+    const active = readActiveLock(lockFile);
+    if (!active || active.pid === selfPid) break;
+    waited = true;
+    const elapsed = Math.floor((Date.now() - started) / 1000);
+    if (ctx?.hasUI) {
+      ctx.ui.setWidget(
+        "gpu-hud",
+        [
+          `⏳ WAITING FOR GPU (${elapsed}s)  •  Held by PID ${active.pid}`,
+          `   Active job: ${active.task}`,
+          `   Paused before waking Basalt — will resume automatically when free.`,
+        ],
+        { placement: "aboveEditor" },
+      );
+    }
+    await sleep(pollMs);
+  }
+
+  if (waited) clearGpuHud(ctx);
+  return waited;
 }
 
 async function evictBasalt(notify?: (msg: string) => void) {
@@ -166,10 +236,11 @@ async function freeComfyUI() {
 
 async function withGpuLease<T>(
   ctx: any,
+  task: string,
   fn: () => Promise<T>,
   opts: { freeComfyOnExit?: boolean; notify?: (msg: string) => void } = {},
 ): Promise<T> {
-  const release = acquireLock();
+  const release = acquireLock(task);
   try {
     await evictBasalt(opts.notify);
     return await fn();
@@ -352,6 +423,16 @@ function waitForWsOpen(ws: WebSocket, timeoutMs = 1500): Promise<void> {
 }
 
 export default function gpuHandoffExtension(pi: ExtensionAPI) {
+  // Multi-Pi session gate: pause other Pi sessions before they wake Basalt while GPU is leased
+  if (typeof (pi as any).on === "function") {
+    pi.on("before_agent_start", async (_event, ctx) => {
+      await waitForOtherGpuLease(ctx);
+    });
+    pi.on("turn_start", async (_event, ctx) => {
+      await waitForOtherGpuLease(ctx);
+    });
+  }
+
   // 1. Run ComfyUI workflow with live step progress, KSampler latent previews, and automatic VRAM handoff
   pi.registerTool({
     name: "comfy_run",
@@ -394,6 +475,7 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
 
       const result = await withGpuLease(
         ctx,
+        `ComfyUI: ${wfName}`,
         async () => {
           const clientId = `pi-${Date.now()}`;
           const wsUrl = cfg.comfyUrl.replace(/^http/, "ws") + `/ws?clientId=${clientId}`;
@@ -529,6 +611,7 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
 
       const result = await withGpuLease(
         ctx,
+        params.command.slice(0, 48),
         async () => {
           emit("[gpu] Freeing ComfyUI VRAM before starting command...");
           await freeComfyUI();
@@ -623,10 +706,13 @@ export default function gpuHandoffExtension(pi: ExtensionAPI) {
           .then((r) => r.stdout.trim())
           .catch(() => "free unavailable"),
       ]);
-      const locked = fs.existsSync(cfg.lockFile);
+      const activeLock = readActiveLock(cfg.lockFile);
+      const lockText = activeLock
+        ? `held by PID ${activeLock.pid} (${activeLock.task})`
+        : "free";
       return {
-        content: [{ type: "text", text: `GPU: ${gpu}\nLock held: ${locked}\n\n${mem}` }],
-        details: { gpu, locked },
+        content: [{ type: "text", text: `GPU: ${gpu}\nLock: ${lockText}\n\n${mem}` }],
+        details: { gpu, locked: Boolean(activeLock), activeLock },
       };
     },
   });

@@ -202,16 +202,49 @@ test("appendTerminalChunk overwrites tqdm carriage-return lines cleanly", () => 
 
 test("acquireLock blocks concurrent holder and recovers stale PID lock", () => {
   const lockPath = path.join(os.tmpdir(), `pi-gpu-test-${Date.now()}.lock`);
-  const release = ext.acquireLock(lockPath);
-  assert.throws(() => ext.acquireLock(lockPath), /already locked/);
+  const release = ext.acquireLock("ComfyUI: h3_video.json", lockPath);
+  assert.throws(() => ext.acquireLock("other", lockPath), /already locked/);
   release();
 
   // Write a stale dead PID
   fs.writeFileSync(lockPath, "99999999");
-  const release2 = ext.acquireLock(lockPath);
-  assert.equal(fs.readFileSync(lockPath, "utf8").trim(), String(process.pid));
+  const release2 = ext.acquireLock("LoRA train", lockPath);
+  const info = ext.readActiveLock(lockPath);
+  assert.equal(info?.pid, process.pid);
+  assert.equal(info?.task, "LoRA train");
   release2();
   assert.equal(fs.existsSync(lockPath), false);
+});
+
+test("multi-session gate pauses other Pi sessions until GPU lock is released", async () => {
+  const lockPath = path.join(os.tmpdir(), `pi-gpu-multi-${Date.now()}.lock`);
+  const release = ext.acquireLock("ComfyUI: h3_video.json", lockPath);
+
+  const widgets: any[] = [];
+  const ctx = {
+    hasUI: true,
+    ui: { setWidget: (k: string, v: any) => widgets.push([k, v]) },
+  };
+
+  // Release the lock after 120ms (simulating Session A finishing)
+  setTimeout(() => release(), 120);
+
+  const t0 = Date.now();
+  // Simulate Session B (different selfPid) hitting before_agent_start / turn_start
+  const waited = await ext.waitForOtherGpuLease(ctx, {
+    lockFile: lockPath,
+    pollMs: 30,
+    selfPid: process.pid + 1,
+  });
+  const dt = Date.now() - t0;
+
+  assert.equal(waited, true);
+  assert.ok(dt >= 100, `expected gate to wait ~120ms, waited ${dt}ms`);
+  assert.ok(
+    widgets.some(([k, v]) => k === "gpu-hud" && Array.isArray(v) && v[0].includes("WAITING FOR GPU")),
+    "expected waiting HUD widget to be shown",
+  );
+  assert.deepEqual(widgets.at(-1), ["gpu-hud", undefined], "expected waiting HUD to clear on resume");
 });
 
 test("comfy_run end-to-end: unloads Basalt, streams KSampler preview, returns image, frees ComfyUI, reloads Basalt", async () => {
