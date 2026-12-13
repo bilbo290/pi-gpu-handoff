@@ -1,0 +1,28 @@
+{
+  "name": "pi-gpu-handoff",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Pi Coding Agent extension for single-GPU handoff between Basalt LLM, ComfyUI (with live KSampler previews), and LoRA training.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bilbo290/pi-gpu-handoff"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/gpu-handoff.ts"
+    ]
+  },
+  "keywords": [
+    "pi-coding-agent",
+    "pi-extension",
+    "basalt",
+    "comfyui",
+    "gpu",
+    "lora",
+    "minimax-h3"
+  ]
+}
